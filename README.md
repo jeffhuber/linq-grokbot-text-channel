@@ -23,11 +23,12 @@ This forwarder implements common protections for public webhook endpoints:
 ### 1. Webhook Signature Verification (Required unless bypassed)
 - Supports [Standard Webhooks](https://docs.linqapp.com/guides/webhooks/) format (`webhook-id`, `webhook-timestamp`, `webhook-signature`)
 - Accepts space-separated multiple `v1,{base64}` signatures (any match succeeds)
-- Falls back to legacy `X-Webhook-Signature` header if needed
+- Scheme is pinned by config (`LINQ_SIGNATURE_SCHEME`, default `standard`); the untimestamped legacy `X-Webhook-Signature` is accepted only with `LINQ_SIGNATURE_SCHEME=legacy`
+- Standard secrets must be `whsec_` + canonical base64 of at least 24 bytes; malformed secrets reject every request
 - Uses constant-time comparison to prevent timing attacks
 - Rejects webhooks older than 5 minutes (replay protection)
 - **Verifies against raw body bytes** (never re-serializes JSON)
-- **Fails closed**: When `LINQ_WEBHOOK_SECRET` is not set, unsigned webhooks are rejected with 401 unless `ALLOW_UNSIGNED_WEBHOOKS=1` is explicitly set (not recommended for production).
+- **Fails closed**: When `LINQ_WEBHOOK_SECRET` is not set, unsigned webhooks are rejected with 401 unless `ALLOW_UNSIGNED_WEBHOOKS=1` is explicitly set. That flag is ignored in production (`VERCEL_ENV` or `NODE_ENV` = `production`).
 - **Security**: When a secret IS configured, invalid or missing signatures always fail with 401, regardless of `ALLOW_UNSIGNED_WEBHOOKS` setting.
 
 ### 2. Sender Validation
@@ -53,13 +54,13 @@ This forwarder implements common protections for public webhook endpoints:
 
 ### 6. Rate Limiting
 - 100 requests per 5 minutes per IP address (extracted from `x-forwarded-for` first hop only for accurate client identification)
-- Returns **200 with `{ ok: true, skipped: true, reason: "rate_limited" }`** (not 429)
-- Linq retries 429/5xx, so rate-limited requests return success to prevent retries
-- `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers on all responses
+- Applied **after** signature verification; failed verifications use a separate bucket so they cannot throttle real deliveries
+- Over-limit requests get **429 with `Retry-After`** so Linq retries instead of dropping the event
+- `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers on verified (accepted) deliveries
 - In-memory store (per-isolate; consider shared store for production scale)
 
 ### 7. Security Headers
-- `X-RateLimit-Limit` and `X-RateLimit-Remaining` on all responses
+- `X-RateLimit-Limit` and `X-RateLimit-Remaining` on verified (accepted) deliveries
 
 ## Quickstart
 
@@ -79,8 +80,9 @@ Copy `forwarder/.env.example` → set in Vercel → Project → Settings → Env
 | `CURSOR_WEBHOOK_KEY` | Bearer token for that webhook |
 | `ALLOWLIST` | Comma-separated E.164 phones (e.g. `+15551234567`) |
 | `LINQ_WEBHOOK_SECRET` | **Required** unless `ALLOW_UNSIGNED_WEBHOOKS=1` is set: Linq webhook signing secret (format: `whsec_...`). When set, invalid signatures always fail regardless of bypass flag |
+| `LINQ_SIGNATURE_SCHEME` | `standard` (default, timestamped Standard Webhooks) or `legacy` (`X-Webhook-Signature`, no timestamp). Only the configured scheme is accepted |
 | `REQUIRE_LINQ_SIGNATURE` | Set to `1` to enforce signature verification (recommended when secret is set) |
-| `ALLOW_UNSIGNED_WEBHOOKS` | Set to `1` to allow unsigned webhooks when NO secret is configured (not recommended for production). Does not override signature failures when a secret IS set |
+| `ALLOW_UNSIGNED_WEBHOOKS` | Set to `1` to allow unsigned webhooks when NO secret is configured, outside production only (ignored when `VERCEL_ENV`/`NODE_ENV` is `production`). Does not override signature failures when a secret IS set |
 
 Redeploy after setting env. Health check: `GET https://YOUR_DEPLOYMENT/` → `{ "ok": true, ... }`.
 
@@ -130,7 +132,7 @@ The parser resolves sender and from-me status across both versions automatically
 
 ### Recommended for Production
 
-1. **Set `LINQ_WEBHOOK_SECRET`**: Get your signing secret from Linq when creating the webhook (step 2 above). The secret will be in the format `whsec_...` (Standard Webhooks) or a raw secret string (legacy).
+1. **Set `LINQ_WEBHOOK_SECRET`**: Get your signing secret from Linq when creating the webhook (step 2 above). The secret will be in the format `whsec_...` (Standard Webhooks). A raw legacy secret also requires `LINQ_SIGNATURE_SCHEME=legacy`.
 
 2. **Set `REQUIRE_LINQ_SIGNATURE=1`**: Enforce signature verification (fail closed).
 
@@ -143,7 +145,7 @@ The parser resolves sender and from-me status across both versions automatically
 For local testing without a signing secret:
 - Set `ALLOW_UNSIGNED_WEBHOOKS=1` to bypass signature verification when no secret is configured
 - The forwarder will log clear warnings when accepting unsigned webhooks
-- Not recommended for production deployments
+- Ignored in production deployments
 - **Important**: This flag does NOT bypass signature failures when `LINQ_WEBHOOK_SECRET` is configured
 
 ### Multi-Instance Deployments
@@ -170,7 +172,7 @@ Client IP is extracted from `x-forwarded-for` (first hop only). Vercel's `x-forw
 - **Raw body verification**: Signature verification uses raw body bytes (never re-serializes JSON).
 - **Sender validation**: Returns **200 with `{ ok: true, skipped: true, reason: "missing_sender" }`** for `message.received` events with no identifiable sender (consistent with Linq retry semantics).
 - **Event type validation**: Only known Linq event types are accepted.
-- **Rate limiting**: 100 requests per 5 minutes per IP address (first hop from `x-forwarded-for`). Returns 200 skipped (not 429) to prevent Linq retries.
+- **Rate limiting**: 100 requests per 5 minutes per IP address (first hop from `x-forwarded-for`). Applied after signature verification; over-limit deliveries get 429 so Linq retries.
 - **Deduplication**: Events are deduplicated by `webhook-id` or `event_id` (10-minute window). Returns 200 skipped for duplicates.
 - **Secrets management**: Keep `CURSOR_WEBHOOK_KEY`, `LINQ_WEBHOOK_SECRET`, and phone numbers out of git.
 - Do **not** run long-lived "webhooks listen" tunnels for production; use this public HTTPS path.

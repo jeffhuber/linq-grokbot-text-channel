@@ -14,8 +14,9 @@
  *   CURSOR_WEBHOOK_KEY       – Bearer token for that webhook
  *   ALLOWLIST                – comma-separated E.164 phones (optional filter)
  *   LINQ_WEBHOOK_SECRET      – Linq webhook signing secret (recommended; if not set, webhooks rejected unless ALLOW_UNSIGNED_WEBHOOKS=1)
+ *   LINQ_SIGNATURE_SCHEME    – "standard" (default; whsec_ secret, timestamped) or "legacy" (X-Webhook-Signature)
  *   REQUIRE_LINQ_SIGNATURE   – set to "1" to enforce signature verification
- *   ALLOW_UNSIGNED_WEBHOOKS  – set to "1" to allow unsigned webhooks (not recommended for production)
+ *   ALLOW_UNSIGNED_WEBHOOKS  – set to "1" to allow unsigned webhooks when no secret is set (ignored in production)
  */
 const crypto = require("crypto");
 const { waitUntil } = require("@vercel/functions");
@@ -38,6 +39,22 @@ setInterval(() => {
     if (now - data.resetAt > 0) rateLimitStore.delete(key);
   }
 }, 10 * 60 * 1000);
+
+/**
+ * Decode a Standard Webhooks secret ("whsec_" + base64 key).
+ * Returns null unless the key is canonical base64 of at least 24 bytes, because
+ * Buffer.from(..., "base64") silently drops invalid input (e.g. "=abc" -> empty key).
+ */
+function decodeStandardSecret(secret) {
+  if (typeof secret !== "string" || !secret.startsWith("whsec_")) return null;
+  const encoded = secret.slice(6);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
+  const key = Buffer.from(encoded, "base64");
+  if (key.length < 24) return null;
+  const canonical = key.toString("base64");
+  if (encoded !== canonical && encoded !== canonical.replace(/=+$/, "")) return null;
+  return key;
+}
 
 /**
  * Verify Standard Webhooks signature (https://docs.linqapp.com/guides/webhooks/)
@@ -81,13 +98,8 @@ function verifyStandardWebhook(headers, rawBodyBuffer, secret) {
     return { valid: false, reason: "no_v1_signatures" };
   }
 
-  // Compute expected signature from raw body bytes
-  // Secret format: "whsec_" prefix, then base64-encoded key
-  let secretBytes;
-  try {
-    const secretStr = secret.startsWith("whsec_") ? secret.slice(6) : secret;
-    secretBytes = Buffer.from(secretStr, "base64");
-  } catch (err) {
+  const secretBytes = decodeStandardSecret(secret);
+  if (!secretBytes) {
     return { valid: false, reason: "invalid_secret_format" };
   }
 
@@ -146,32 +158,28 @@ function verifyLegacyWebhook(headers, rawBodyBuffer, secret) {
 }
 
 /**
- * Verify webhook signature (try Standard Webhooks first, fall back to legacy)
+ * Verify webhook signature using the operator-configured scheme only.
+ * The caller's headers never select the scheme, so legacy (untimestamped)
+ * signatures are rejected unless LINQ_SIGNATURE_SCHEME=legacy.
  */
-function verifyWebhookSignature(headers, rawBodyBuffer, secret) {
+function verifyWebhookSignature(headers, rawBodyBuffer, secret, scheme) {
   if (!secret) {
     return { valid: false, reason: "no_secret_configured" };
   }
-
-  // Try Standard Webhooks first
-  if (headers["webhook-id"]) {
-    return verifyStandardWebhook(headers, rawBodyBuffer, secret);
-  }
-
-  // Fall back to legacy signature
-  if (headers["x-webhook-signature"]) {
+  if (scheme === "legacy") {
     return verifyLegacyWebhook(headers, rawBodyBuffer, secret);
   }
-
-  return { valid: false, reason: "no_signature_headers" };
+  if (scheme === "standard") {
+    return verifyStandardWebhook(headers, rawBodyBuffer, secret);
+  }
+  return { valid: false, reason: "invalid_signature_scheme" };
 }
 
 /**
- * Simple rate limiting (per IP, 100 requests per 5 minutes)
+ * Simple rate limiting (per bucket key, 100 requests per 5 minutes)
  */
-function checkRateLimit(ip) {
+function checkRateLimit(key) {
   const now = Date.now();
-  const key = `ip:${ip}`;
   const limit = 100;
   const windowMs = 5 * 60 * 1000;
 
@@ -244,30 +252,25 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  // Rate limiting - return 200 skipped instead of 429 (Linq retries 429/5xx)
-  // Extract client IP from x-forwarded-for (first hop only) for rate-limit key normalization
+  // Rate limiting runs after signature verification (see below) so that
+  // unauthenticated traffic cannot exhaust the bucket used by real deliveries.
   const ip = getClientIp(req);
-  const rateLimit = checkRateLimit(ip);
-  res.setHeader("X-RateLimit-Limit", "100");
-  res.setHeader("X-RateLimit-Remaining", String(rateLimit.remaining));
-  
-  if (!rateLimit.allowed) {
-    res.statusCode = 200;
+  const sendRateLimited = (rateLimit) => {
+    const retryAfter = Math.max(1, Math.ceil((rateLimit.resetAt - Date.now()) / 1000));
+    res.statusCode = 429;
+    res.setHeader("Retry-After", String(retryAfter));
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ 
-      ok: true, 
-      skipped: true, 
-      reason: "rate_limited",
-      retryAfter: Math.ceil((rateLimit.resetAt - Date.now()) / 1000)
-    }));
-    return;
-  }
+    res.end(JSON.stringify({ error: "rate_limited", retryAfter }));
+  };
 
+  const isProduction = process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production";
   const cursorUrl = process.env.CURSOR_WEBHOOK_URL;
   const cursorKey = process.env.CURSOR_WEBHOOK_KEY;
   const linqSecret = process.env.LINQ_WEBHOOK_SECRET;
   const requireSignature = process.env.REQUIRE_LINQ_SIGNATURE === "1";
-  const allowUnsigned = process.env.ALLOW_UNSIGNED_WEBHOOKS === "1";
+  // ALLOW_UNSIGNED_WEBHOOKS is a local-dev escape hatch and is never honored in production
+  const allowUnsigned = process.env.ALLOW_UNSIGNED_WEBHOOKS === "1" && !isProduction;
+  const signatureScheme = (process.env.LINQ_SIGNATURE_SCHEME || "standard").trim().toLowerCase();
   const allowlist = (process.env.ALLOWLIST || "")
     .split(",")
     .map((s) => s.trim())
@@ -412,7 +415,7 @@ module.exports = async function handler(req, res) {
   // Empty body check: if content-length > 0 but buffer is empty, fail closed
   // (Note: Content-Length mismatch is now caught in stream reader above)
   if (contentLength > 0 && rawBodyBuffer.length === 0) {
-    if (linqSecret || requireSignature) {
+    if (linqSecret || requireSignature || !allowUnsigned) {
       // Signature expected - fail with 401
       res.statusCode = 401;
       res.setHeader("Content-Type", "application/json");
@@ -436,13 +439,20 @@ module.exports = async function handler(req, res) {
 
   // Signature verification with production safety (fail-closed)
   // When a secret is configured: invalid signatures always fail (bypass flag ignored)
-  // When no secret is configured: fail closed unless ALLOW_UNSIGNED_WEBHOOKS=1
-  const isProduction = process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production";
-  
+  // When no secret is configured: fail closed unless ALLOW_UNSIGNED_WEBHOOKS=1 (never in production)
   if (linqSecret || requireSignature) {
     // Secret is configured - verify signature and always reject on failure
-    const verification = verifyWebhookSignature(req.headers, rawBodyBuffer, linqSecret);
+    const verification = verifyWebhookSignature(req.headers, rawBodyBuffer, linqSecret, signatureScheme);
     if (!verification.valid) {
+      // Failed verifications use their own bucket so they never throttle real deliveries
+      const failLimit = checkRateLimit(`authfail:${ip}`);
+      if (!failLimit.allowed) {
+        sendRateLimited(failLimit);
+        return;
+      }
+      if (verification.reason === "invalid_secret_format" || verification.reason === "invalid_signature_scheme") {
+        console.error("webhook_secret_misconfigured", { reason: verification.reason });
+      }
       // ALLOW_UNSIGNED_WEBHOOKS does not override a configured secret
       res.statusCode = 401;
       res.setHeader("Content-Type", "application/json");
@@ -462,13 +472,22 @@ module.exports = async function handler(req, res) {
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({
         error: "webhook_signature_required",
-        message: "LINQ_WEBHOOK_SECRET is required. Set ALLOW_UNSIGNED_WEBHOOKS=1 to override (not recommended)."
+        message: "LINQ_WEBHOOK_SECRET is required. ALLOW_UNSIGNED_WEBHOOKS=1 overrides this only outside production."
       }));
       return;
     } else {
-      // Warn when explicitly allowing unsigned (even in dev)
-      console.warn("⚠️  WARNING: Accepting unsigned webhooks (ALLOW_UNSIGNED_WEBHOOKS=1). Not recommended for production!");
+      // Warn when explicitly allowing unsigned (dev only)
+      console.warn("⚠️  WARNING: Accepting unsigned webhooks (ALLOW_UNSIGNED_WEBHOOKS=1). Never honored in production.");
     }
+  }
+
+  // Rate limit accepted deliveries; 429 (not 200) so Linq retries instead of dropping the event
+  const rateLimit = checkRateLimit(`ip:${ip}`);
+  res.setHeader("X-RateLimit-Limit", "100");
+  res.setHeader("X-RateLimit-Remaining", String(rateLimit.remaining));
+  if (!rateLimit.allowed) {
+    sendRateLimited(rateLimit);
+    return;
   }
 
   // Cursor env validation (must happen BEFORE deduplication to avoid marking events as seen when misconfigured)
@@ -480,7 +499,8 @@ module.exports = async function handler(req, res) {
   }
 
   // Event deduplication (using webhook-id or event_id)
-  const webhookId = req.headers["webhook-id"];
+  // webhook-id is only covered by the signature in the standard scheme
+  const webhookId = signatureScheme === "legacy" ? undefined : req.headers["webhook-id"];
   const eventId = webhookId || body.event_id || body.id;
   if (eventId) {
     const dedupeCheck = checkDuplicate(eventId);
