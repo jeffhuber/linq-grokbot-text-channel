@@ -451,12 +451,17 @@ async function testLegacyOnlySignatureRejected() {
   await withEnv({ LINQ_WEBHOOK_SECRET: legacySecret, LINQ_SIGNATURE_SCHEME: 'legacy' }, async (calls) => {
     expectStatus(await post(headers, RECEIVED), 200, 'legacy signature with LINQ_SIGNATURE_SCHEME=legacy');
     if (calls.length !== 1) throw new Error('explicit legacy scheme should forward');
+    // webhook-id is unsigned in legacy mode, so changing it must not bypass event_id dedupe
+    const body = JSON.stringify({ ...JSON.parse(RECEIVED), event_id: 'evt_legacy_1' });
+    const sig = 'sha256=' + crypto.createHmac('sha256', legacySecret).update(body).digest('hex');
+    for (const id of ['a', 'b']) await post({ ...headers, 'x-webhook-signature': sig, 'webhook-id': id }, body);
+    if (calls.length !== 2) throw new Error('legacy replay with new webhook-id bypassed dedupe');
   });
   console.log('✓ Legacy-only signature rejected unless configured test passed');
 }
 
 async function testMalformedSecretRejected() {
-  for (const secret of ['=abc', 'whsec_=abc', 'whsec_', 'whsec_dGVzdHNlY3JldDEyMzQ1']) {
+  for (const secret of ['=abc', 'whsec_=abc', 'whsec_', 'whsec_dGVzdHNlY3JldDEyMzQ1', VALID_SECRET + '=']) {
     await withEnv({ LINQ_WEBHOOK_SECRET: secret }, async (calls) => {
       // Signature computed with whatever key Buffer.from would have produced (empty for "=abc")
       const headers = { ...standardHeaders(secret, RECEIVED, `msg_bad_${secret}`), 'x-forwarded-for': '198.51.100.3' };

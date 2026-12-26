@@ -51,7 +51,8 @@ function decodeStandardSecret(secret) {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
   const key = Buffer.from(encoded, "base64");
   if (key.length < 24) return null;
-  if (key.toString("base64").replace(/=+$/, "") !== encoded.replace(/=+$/, "")) return null;
+  const canonical = key.toString("base64");
+  if (encoded !== canonical && encoded !== canonical.replace(/=+$/, "")) return null;
   return key;
 }
 
@@ -498,7 +499,8 @@ module.exports = async function handler(req, res) {
   }
 
   // Event deduplication (using webhook-id or event_id)
-  const webhookId = req.headers["webhook-id"];
+  // webhook-id is only covered by the signature in the standard scheme
+  const webhookId = signatureScheme === "legacy" ? undefined : req.headers["webhook-id"];
   const eventId = webhookId || body.event_id || body.id;
   if (eventId) {
     const dedupeCheck = checkDuplicate(eventId);
