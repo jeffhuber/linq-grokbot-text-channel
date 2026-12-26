@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const handler = require('./api/index.js');
 
 /**
@@ -158,7 +159,7 @@ async function testFailClosedNoSecretNoBypass() {
 async function testInvalidSignature() {
   // Secret set + unsigned/invalid signature → 401
   const originalSecret = process.env.LINQ_WEBHOOK_SECRET;
-  process.env.LINQ_WEBHOOK_SECRET = 'whsec_dGVzdHNlY3JldDEyMzQ1'; // base64("testsecret12345")
+  process.env.LINQ_WEBHOOK_SECRET = VALID_SECRET;
   
   try {
     const bodyStr = '{"event_type":"message.received","data":{}}';
@@ -196,7 +197,7 @@ async function testBypassIgnoredWhenSecretSet() {
   const originalSecret = process.env.LINQ_WEBHOOK_SECRET;
   const originalBypass = process.env.ALLOW_UNSIGNED_WEBHOOKS;
   
-  process.env.LINQ_WEBHOOK_SECRET = 'whsec_dGVzdHNlY3JldDEyMzQ1';
+  process.env.LINQ_WEBHOOK_SECRET = VALID_SECRET;
   process.env.ALLOW_UNSIGNED_WEBHOOKS = '1';
   
   try {
@@ -375,6 +376,123 @@ async function testContentLengthMismatch() {
   console.log('✓ Content-Length mismatch (body incomplete) test passed');
 }
 
+const VALID_SECRET = 'whsec_' + Buffer.alloc(32, 7).toString('base64');
+const SENDER = '+15551234567';
+const RECEIVED = JSON.stringify({ event_type: 'message.received', data: { sender_handle: { handle: SENDER } } });
+
+function standardHeaders(secret, bodyStr, id) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
+  const sig = crypto.createHmac('sha256', key).update(`${id}.${ts}.${bodyStr}`).digest('base64');
+  return { 'webhook-id': id, 'webhook-timestamp': ts, 'webhook-signature': `v1,${sig}` };
+}
+
+async function post(headers, bodyStr) {
+  const req = createMockRequest('POST', {
+    'content-type': 'application/json',
+    'content-length': String(Buffer.byteLength(bodyStr)),
+    ...headers
+  }, [bodyStr]);
+  const res = createMockResponse();
+  const p = handler(req, res);
+  req._triggerData();
+  req._triggerEnd();
+  await p;
+  return res;
+}
+
+// Runs fn with env overrides and a fetch spy; restores everything afterwards.
+async function withEnv(overrides, fn) {
+  const keys = ['LINQ_WEBHOOK_SECRET', 'ALLOW_UNSIGNED_WEBHOOKS', 'REQUIRE_LINQ_SIGNATURE', 'LINQ_SIGNATURE_SCHEME',
+    'VERCEL_ENV', 'NODE_ENV', 'CURSOR_WEBHOOK_URL', 'CURSOR_WEBHOOK_KEY', 'ALLOWLIST'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const originalFetch = global.fetch;
+  const calls = [];
+  global.fetch = async (...args) => { calls.push(args); return { text: async () => '' }; };
+  for (const k of keys) delete process.env[k];
+  Object.assign(process.env, {
+    CURSOR_WEBHOOK_URL: 'https://example.com/webhook', CURSOR_WEBHOOK_KEY: 'k', ALLOWLIST: SENDER, ...overrides
+  });
+  try {
+    await fn(calls);
+  } finally {
+    global.fetch = originalFetch;
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+}
+
+function expectStatus(res, status, label) {
+  if (res.statusCode !== status) {
+    throw new Error(`${label}: expected ${status}, got ${res.statusCode} ${res.getBody()}`);
+  }
+}
+
+async function testProductionIgnoresAllowUnsigned() {
+  await withEnv({ VERCEL_ENV: 'production', ALLOW_UNSIGNED_WEBHOOKS: '1' }, async (calls) => {
+    const res = await post({ 'x-forwarded-for': '198.51.100.1' }, RECEIVED);
+    expectStatus(res, 401, 'prod + ALLOW_UNSIGNED + no secret');
+    if (calls.length !== 0) throw new Error('fetch must not be called');
+  });
+  console.log('✓ Production ignores ALLOW_UNSIGNED_WEBHOOKS test passed');
+}
+
+async function testLegacyOnlySignatureRejected() {
+  const legacySecret = 'raw-legacy-secret';
+  const legacySig = 'sha256=' + crypto.createHmac('sha256', legacySecret).update(RECEIVED).digest('hex');
+  const headers = { 'x-forwarded-for': '198.51.100.2', 'x-webhook-signature': legacySig };
+  await withEnv({ LINQ_WEBHOOK_SECRET: legacySecret }, async (calls) => {
+    const res = await post(headers, RECEIVED);
+    expectStatus(res, 401, 'legacy-only signature under default scheme');
+    if (calls.length !== 0) throw new Error('fetch must not be called');
+  });
+  await withEnv({ LINQ_WEBHOOK_SECRET: legacySecret, LINQ_SIGNATURE_SCHEME: 'legacy' }, async (calls) => {
+    expectStatus(await post(headers, RECEIVED), 200, 'legacy signature with LINQ_SIGNATURE_SCHEME=legacy');
+    if (calls.length !== 1) throw new Error('explicit legacy scheme should forward');
+  });
+  console.log('✓ Legacy-only signature rejected unless configured test passed');
+}
+
+async function testMalformedSecretRejected() {
+  for (const secret of ['=abc', 'whsec_=abc', 'whsec_', 'whsec_dGVzdHNlY3JldDEyMzQ1']) {
+    await withEnv({ LINQ_WEBHOOK_SECRET: secret }, async (calls) => {
+      // Signature computed with whatever key Buffer.from would have produced (empty for "=abc")
+      const headers = { ...standardHeaders(secret, RECEIVED, `msg_bad_${secret}`), 'x-forwarded-for': '198.51.100.3' };
+      const res = await post(headers, RECEIVED);
+      expectStatus(res, 401, `malformed secret ${secret}`);
+      if (JSON.parse(res.getBody()).reason !== 'invalid_secret_format') throw new Error(`expected invalid_secret_format`);
+      if (calls.length !== 0) throw new Error('fetch must not be called');
+    });
+  }
+  console.log('✓ Malformed whsec_ secret rejected test passed');
+}
+
+async function testUnsignedFloodDoesNotBlockSignedDelivery() {
+  await withEnv({ LINQ_WEBHOOK_SECRET: VALID_SECRET, REQUIRE_LINQ_SIGNATURE: '1' }, async (calls) => {
+    const ip = { 'x-forwarded-for': '203.0.113.7' };
+    for (let i = 0; i < 100; i++) await post(ip, RECEIVED);
+    const res = await post({ ...ip, ...standardHeaders(VALID_SECRET, RECEIVED, 'msg_flood_ok') }, RECEIVED);
+    expectStatus(res, 200, 'signed delivery after unsigned flood');
+    if (!JSON.parse(res.getBody()).accepted || calls.length !== 1) throw new Error('signed delivery not forwarded');
+  });
+  console.log('✓ Unsigned flood does not block signed delivery test passed');
+}
+
+async function testVerifiedOverLimitReturns429() {
+  await withEnv({ LINQ_WEBHOOK_SECRET: VALID_SECRET }, async (calls) => {
+    const ip = { 'x-forwarded-for': '203.0.113.8' };
+    for (let i = 0; i < 100; i++) {
+      expectStatus(await post({ ...ip, ...standardHeaders(VALID_SECRET, RECEIVED, `msg_lim_${i}`) }, RECEIVED), 200, `delivery ${i}`);
+    }
+    const res = await post({ ...ip, ...standardHeaders(VALID_SECRET, RECEIVED, 'msg_lim_over') }, RECEIVED);
+    expectStatus(res, 429, 'verified delivery over limit');
+    if (!res.getHeaders()['Retry-After'] || calls.length !== 100) throw new Error('expected Retry-After and no forward');
+  });
+  console.log('✓ Verified delivery over limit returns 429 test passed');
+}
+
 // Run all tests
 async function runTests() {
   try {
@@ -387,6 +505,11 @@ async function runTests() {
     await testOversizedBodyContentLength();
     await testOversizedBodyStreaming();
     await testContentLengthMismatch();
+    await testProductionIgnoresAllowUnsigned();
+    await testLegacyOnlySignatureRejected();
+    await testMalformedSecretRejected();
+    await testUnsignedFloodDoesNotBlockSignedDelivery();
+    await testVerifiedOverLimitReturns429();
     
     console.log('\nAll tests passed! ✓');
     // Force exit to avoid hanging on setInterval in handler
